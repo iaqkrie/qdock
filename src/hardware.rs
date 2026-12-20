@@ -122,6 +122,12 @@ impl Hardware {
                             while let Ok(next) = rx.try_recv() {
                                 target = next
                             }
+                            // A primary-display switch can leave the old DDC handle valid.
+                            if display
+                                != MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+                            {
+                                break false;
+                            }
                             if SetMonitorBrightness(
                                 h,
                                 lo + ((hi - lo) as f64 * target as f64 / 100.).round() as u32,

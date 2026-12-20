@@ -28,7 +28,7 @@ const ACTIONS: [(f32, f32, f32, &str); 6] = [
     (590., 520., 134., "Сохранить"),
 ];
 fn nav_y(i: usize) -> f32 {
-    86. + i as f32 * 36. + if i >= 5 { 32. } else { 0. }
+    86. + i as f32 * 36. + if i >= 6 { 32. } else { 0. }
 }
 #[derive(Clone, Copy, Default)]
 struct Editor {
@@ -77,12 +77,12 @@ thread_local! {
 pub fn current() -> Prefs {
     PREFS.get()
 }
-pub fn load() {
-    if let Ok(path) = config("settings") {
-        if let Ok(prefs) = import(&path) {
-            PREFS.set(prefs)
-        }
-    }
+pub fn load() -> Result<()> {
+    let prefs = load_config("settings", 65536, |data| {
+        Prefs::parse(std::str::from_utf8(data).ok()?)
+    })?;
+    PREFS.set(prefs.unwrap_or_default());
+    Ok(())
 }
 pub unsafe fn contains(p: POINT) -> bool {
     let h = EDITOR.get().window;
@@ -116,7 +116,7 @@ unsafe fn create() -> Result<HWND> {
     });
     let style = WS_CAPTION | WS_SYSMENU;
     let ex = WS_EX_TOOLWINDOW;
-    let dpi = GetDpiForSystem();
+    let dpi = primary_dpi();
     let s = scale()
         .min((screen().bottom - bar_height() - 48) as f32 / HEIGHT as f32)
         .min((screen().right - 48) as f32 / WIDTH as f32);
@@ -268,6 +268,7 @@ unsafe fn action(h: HWND, i: usize) {
         }
         SAVE => {
             if let Err(err) = save_file("settings", current().encode().as_bytes()) {
+                diagnose(&format!("Save settings: {err}"));
                 alert(&format!("Не удалось сохранить настройки\n{err}"));
                 return;
             }
@@ -447,7 +448,7 @@ unsafe fn paint(ui: &Ui, e: Editor) {
     ui.label("qDock", HEADING, 58., 28., 108., true);
     ui.color(muted, 1.);
     ui.label("Элементы", BODY, 21., 58., 140., true);
-    ui.label("Оформление", BODY, 21., 265., 140., true);
+    ui.label("Оформление", BODY, 21., 301., 140., true);
     for (i, p) in PAGES.iter().enumerate() {
         let y = nav_y(i);
         let selected = e.page == i;
@@ -638,7 +639,25 @@ fn config_round_trip_and_migration() {
         (1, 1, 1)
     );
     assert_eq!(old.clear_shadow, 30);
+    let legacy = "popup_text=1\nshadow=30";
+    let explicit = "tray_text=2\ncenter_text=0\ncalendar_text=2\nclear_shadow=80";
+    let mixed = Prefs::parse(&format!("{explicit}\n{legacy}")).unwrap();
+    assert_eq!(mixed.clear_shadow, 80);
+    assert_eq!(
+        (mixed.tray_text, mixed.center_text, mixed.calendar_text),
+        (2, 0, 2)
+    );
+    assert_eq!(Prefs::parse(&format!("{legacy}\n{explicit}")), Some(mixed));
     assert_eq!(Prefs::parse(&old.encode()), Some(old));
+    let v1 = old
+        .encode()
+        .replace("qdock=2", "qdock=1")
+        .lines()
+        .filter(|s| !s.starts_with("launcher_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(Prefs::parse(&v1), Some(old));
+    assert!(Prefs::parse(&v1.replace("qdock=1", "qdock=2")).is_none());
     let mut p = Prefs::default();
     for row in PAGES.iter().flat_map(|page| page.rows) {
         let (min, max) = row.kind.bounds();

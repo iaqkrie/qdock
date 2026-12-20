@@ -34,6 +34,8 @@ cbuffer Layout {
     float popupScale;
     float3 micColor;
     float clockRadius;
+    float4 launcher;
+    float4 motion;
     // Hover, running, source extent in the atlas, normalized source origin.
     float4 items[128];
     float4 origins[128];
@@ -65,7 +67,7 @@ float3 panelGlass(float2 pixel,float2 n,float depth,float4 shape,float darkInk) 
     float2 radius=shape.zw*panel.zw;
     float2 local=pixel/scale-panel.xy-shape.xy*panel.zw;
     float2 st=local/max(radius,1);
-    float blurOffset=(glassStyle.optics.x-.5)*3.5;
+    float blurOffset=(glassStyle.optics.x-.5)*3.5+(launcher.x>0 ? .85 : 0);
     float thickness=min(lerp(5,22,growth)*glassStyle.optics.z,min(radius.x,radius.y)*.65);
     float t=saturate(1-depth/max(1,thickness));
     float bevel=t*t;
@@ -145,7 +147,6 @@ float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
         float blur=saturate((optics.x-.12)/.65);
         float3 soft=desktop.SampleLevel(linearClamp,uv/resolution,log2(scale)+1.4+4*optics.x).rgb;
         c=lerp(c,soft,sqrt(blur));
-        c*=1-.09*smoothstep(.45,1,luminance(c));
         float fringeLod=0;
         c.r+=.18*bend*(desktop.SampleLevel(linearClamp,(uv-.8*ray)/resolution,fringeLod).r-c.r);
         c.b+=.18*bend*(desktop.SampleLevel(linearClamp,(uv+.8*ray)/resolution,fringeLod).b-c.b);
@@ -161,7 +162,7 @@ float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
     float rim=exp(-depth*1.32);
     float focus=exp(-pow(abs(depth-thickness*.235)*5.8/thickness,2));
     float strength=strip?.81:1;
-    c*=1-strength*(strip?.045:(.085+.21*lightness))*bend;
+    c*=1-strength*(strip?.045:(.075-.045*lightness))*bend;
     c+=strength*optics.w*(.016+.088*key+.049*glow)*focus;
     float reflection=(.18+.65*key+.24*glow)*rim+(.064*key+.16*glow*facing)*bend;
     if(strip) {
@@ -190,7 +191,7 @@ float3 drawItem(float3 color,float2 p,uint slot) {
     color = color*(1-icon.a)+icon.rgb;
     if (items[slot].y>0 && abs(p.x)<4 && abs(p.y-31)<4) {
         float dist = length(p-float2(0,31));
-        float2 center = float2(22*scale+(slot+.5)*pitch,resolution.y*.5+(slide+31)*scale);
+        float2 center = float2(22*scale+launcher.z+(slot+.5)*pitch,(resolution.y+motion.z)*.5+(slide+31)*scale);
         float3 under = background(center-float2(0,7)*scale);
         float dotColor = luminance(under)>.65 ? .13 : 1;
         color = lerp(color,1-dotColor,.2*saturate(.5+(3.1-dist)*scale));
@@ -319,11 +320,23 @@ float dropDistance(float2 v,float2 axis,float stretch,float z,float press) {
     float along=dot(q,axis);
     q=q*stretch+axis*along*(1/stretch-stretch);
     float size=lerp(9,calendar>0 ? 15.5:18,z)*selector.x*(1+.036*press);
+    if(launcher.x>0) {
+        float halfSide=lerp(12,40,z)*clamp(selector.x,.95,1.08);
+        return roundedBox(q,halfSide.xx,halfSide*.42);
+    }
     return roundedBox(q,size.xx,size*(calendar>0 ? 1.:.79));
 }
 
 float4 overlay(float2 local,float level) {
-    float2 size=trayProgress>0 ? float2(264,224) : float2(320,324);
+    float2 size=launcher.x>0 ? launcher.xy : (trayProgress>0 ? float2(264,224) : float2(320,324));
+    if(launcher.x>0 && motion.y>0) {
+        float edge=min(local.y-motion.x,size.y-local.y);
+        size.y+=motion.y;
+        if(local.y>motion.x+12) {
+            local.y+=motion.w;
+            return content.SampleLevel(linearClamp,local/size,level)*smoothstep(12,21,edge);
+        }
+    }
     return content.SampleLevel(linearClamp,local/size,level);
 }
 
@@ -352,13 +365,18 @@ float3 popupColor(float3 base,float2 pixel,float2 local,float opacity,float dark
     }
     float3 c=compositeLabel(base,local,lod,darkInk,opacity);
     float z=saturate(lens.z)*opacity;
+    if(launcher.x>0) z*=smoothstep(10,18,min(local.y-motion.x,launcher.y-local.y));
     if((!tray && calendar==0) || z<.002) return c;
     float lag=length(wake.xy);
     float2 axis=lag>.001 ? wake.xy/lag : float2(1,0);
     float stretch=1+.49*selector.z*lag/(lag+14);
     float press=lens.w;
+    if(launcher.x>0) {
+        stretch=1+(stretch-1)*.23;
+        press*=.4;
+    }
     float2 v=local-lens.xy+axis*min(5.,lag*.17*selector.z);
-    if(any(abs(v)>50)) return c;
+    if(any(abs(v)>(launcher.x>0?90:50))) return c;
     float d=dropDistance(v,axis,stretch,z,press);
     if(d>7) return c;
     float2 gradient=float2(dropDistance(v+float2(.18,0),axis,stretch,z,press),
@@ -403,12 +421,22 @@ float3 surface(float2 local,float4 shape,float roundness) {
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy>=resolution)) return;
     float2 pixel = id.xy+.5;
-    float2 p = (pixel-resolution*.5)/scale-float2(0,slide);
-    float2 q = abs(p)-float2(resolution.x*.5/scale-42,6);
+    float2 p = (pixel-resolution*.5-float2(0,motion.z*.5))/scale-float2(0,slide);
+    float2 edgePos=p;
+    float slope=0;
+    if(topBar==0 && motion.y>0 && p.y<0) {
+        // Deform only the upper lip. Its derivative also steers the refracted light.
+        float phase=clamp((pixel.x/scale-motion.x)/90,-1,1)*3.141593;
+        float lift=.5*motion.y*smoothstep(0,26,-p.y);
+        edgePos.y+=lift*(1+cos(phase));
+        slope=-lift*sin(phase)*(3.141593/90);
+    }
+    float2 q = abs(edgePos)-float2(resolution.x*.5/scale-42,6);
     float2 corner = max(q,0);
     float radius = length(corner);
     float d = radius+min(max(q.x,q.y),0)-32;
-    float2 normal = radius>.001 ? sign(p)*corner/radius : float2(0,sign(p.y));
+    float2 normal = radius>.001 ? sign(edgePos)*corner/radius : float2(0,sign(edgePos.y));
+    if(slope!=0) normal=normalize(normal+float2(normal.y*slope,0));
     float2 local=0;
     float growth=1;
     float4 shape=0;
@@ -416,7 +444,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (topBar>0) {
         float2 pos=pixel/scale;
         // The fixed strip never shares geometry with either popup.
-        if (id.y < floor(28*scale+.5)) {
+        if (launcher.x==0 && id.y < floor(28*scale+.5)) {
             float3 strip=glassColor(pixel,float2(0,1),28-pos.y,true);
             float2 offset=pos-float2(resolution.x/scale-24,14);
             float button=1-smoothstep(0,1,roundedBox(offset,float2(15,11),10));
@@ -431,7 +459,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint index=id.y*(uint)resolution.x+id.x;
         if(growth<=0) {outputPixels[index]=0;return;}
         local=(pos-panel.xy)/panel.zw;
-        float2 size=trayProgress>0 ? float2(264,trayHeight) : float2(320,324);
+        float2 size=launcher.x>0 ? launcher.xy : (trayProgress>0 ? float2(264,trayHeight) : float2(320,324));
         if(any(abs(pos-panel.xy-size*panel.zw*.5)>size*panel.zw*.5+40)) {outputPixels[index]=0;return;}
         shape=size.xyxy*.5;
         float roundness=lerp(54,(trayProgress>0?28:32)*popupScale,smoothstep(.38,1,growth));
@@ -453,17 +481,27 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         d=field.z;
         normal=field.xy;
-        // Blend the expanding glass with a bead anchored under the invoking button.
-        // Pull the bead back through the fixed strip as the sheet separates.
-        if(growth<1 && pos.y<80) {
-            float anchor=trayProgress>0 ? trayAnchor : (calendar>0 ? resolution.x/(2*scale):resolution.x/scale-24);
-            float detach=smoothstep(.68,.975,growth);
-            float bead=8+18*sin(growth*3.141593);
-            float2 v=pos-float2(anchor,28-bead*.52-22*detach);
-            // The right-hand button sits over the rounded corner rather than the center.
-            if(trayProgress==0 && calendar==0) v.x+=min(v.y*.5,19)*(1-detach);
+        if(launcher.x>0 ? growth<.94 : growth<1 && pos.y<80) {
+            float2 v;
+            float bead,k;
+            if(launcher.x>0) {
+                // Retract into the moving lower edge without pinching the neck to a point.
+                float2 halfSize=size*panel.zw*.5;
+                float inset=min(roundness,min(halfSize.x,halfSize.y));
+                float ax=clamp(launcher.z,panel.x+inset,panel.x+2*halfSize.x-inset);
+                float detach=smoothstep(.4,.94,growth);
+                bead=min(22,inset);
+                v=pos-float2(ax,panel.y+2*halfSize.y-(.65+.6*detach)*bead);
+                k=max(.001,.85*bead*(1-detach));
+            } else {
+                float anchor=trayProgress>0 ? trayAnchor : (calendar>0 ? resolution.x/(2*scale):resolution.x/scale-24);
+                float detach=smoothstep(.68,.975,growth);
+                bead=8+18*sin(growth*3.141593);
+                v=pos-float2(anchor,28-bead*.52-22*detach);
+                if(trayProgress==0 && calendar==0) v.x+=min(v.y*.5,19)*(1-detach);
+                k=lerp(19,5,detach);
+            }
             float bridge=length(v)-bead;
-            float k=lerp(19,5,detach);
             float blend=saturate(.5+.5*(d-bridge)/k);
             d=lerp(d,bridge,blend)-k*blend*(1-blend);
             float2 gradient=lerp(normal,v/max(.001,length(v)),blend);
@@ -486,23 +524,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         float lum=luminance(background(pixel));
         float distance=max(0,d);
         float reach=topBar>0?18:10;
-        if(topBar>0) {
+        if(topBar==0 || launcher.x>0) {
+            shadow=(.115+.07*lum+.04*normal.y)*exp(-distance*.235);
+        } else {
             float detail=abs(lum-luminance(desktop.SampleLevel(linearClamp,pixel/resolution,log2(scale)+3.6).rgb));
             shadow=(.061+.029*normal.y+.07*saturate(4*detail))*exp(-distance*.205);
-        } else shadow=(.21+.18*lum+.10*normal.y)*exp(-distance*.29);
+        }
         shadow*=glassStyle.finish.y*(1-smoothstep(reach*.55,reach,d));
     }
     float3 color=0;
     if(coverage>0) {
         color=topBar>0 ? panelGlass(pixel,normal,max(0,-d),shape,darkInk) :
                          glassColor(pixel,normal,max(0,-d),false);
+        if(topBar==0 || launcher.x>0) {
+            float bright=smoothstep(.55,.97,luminance(color));
+            float rim=exp(-abs(d+1.4)*1.25);
+            color*=1-bright*(.014+.104*rim);
+        }
         if(topBar>0) {
             color=popupColor(color,pixel,local,smoothstep(.43,.88,growth),darkInk);
+        } else if (launcher.z>0 && pixel.x<22*scale+launcher.z) {
+            float2 u=float2((pixel.x-22*scale-launcher.z*.5)/scale,p.y+3*launcher.w)/(1+.12*launcher.w);
+            float tile=roundedBox(abs(u)-9,float2(7.5,7.5),4);
+            float3 ink=lerp(float3(.08,.14,.23),float3(.97,.99,1),1-smoothstep(.45,.7,luminance(color)));
+            color=lerp(color,ink,saturate(.5-tile*scale)*.94);
         } else if (count>0) {
-            uint slot = min(count-1,(uint)max(0,floor((pixel.x-22*scale)/pitch)));
-            float x = (pixel.x-22*scale-(slot+.5)*pitch)/scale;
+            uint slot = min(count-1,(uint)max(0,floor((pixel.x-22*scale-launcher.z)/pitch)));
+            float x = (pixel.x-22*scale-launcher.z-(slot+.5)*pitch)/scale;
             color = drawItem(color,float2(x,p.y),slot);
-        } else {
+        } else if(launcher.z==0) {
             float crossDist = max(min(abs(p.x),abs(p.y))-1.25,max(abs(p.x),abs(p.y))-10);
             color = lerp(color,1,saturate(.5-crossDist*scale));
         }

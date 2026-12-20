@@ -166,9 +166,7 @@ impl Calendar {
         self.select(next);
     }
     pub fn scroll(&mut self, delta: i32) {
-        self.wheel_delta += delta;
-        let months = self.wheel_delta / 120;
-        self.wheel_delta %= 120;
+        let months = crate::wheel_steps(&mut self.wheel_delta, delta);
         let mut next = self.date;
         next.step(-months);
         self.select(next);

@@ -78,6 +78,8 @@ pub struct Layout {
     pub popup_scale: f32,
     pub mic_color: [f32; 3],
     pub clock_radius: f32,
+    pub launcher: [f32; 4],
+    pub motion: [f32; 4], // Dock crest x, lift, extra pixels, unused. Menu header, extra rows in pixels, unused, scroll offset.
     pub items: [[f32; 4]; 128],
     pub origins: [[f32; 4]; 128],
 }
@@ -98,7 +100,7 @@ impl Default for Layout {
         }
     }
 }
-const _: () = assert!(size_of::<Layout>() == 4560);
+const _: () = assert!(size_of::<Layout>() == 4592);
 pub struct Dib {
     dc: HDC,
     image: HBITMAP,
@@ -205,6 +207,14 @@ impl Drop for Dib {
         }
     }
 }
+pub unsafe fn native_icon(icon: HICON) -> Option<Vec<u32>> {
+    let mut dib = Dib::new(256, 256).ok()?;
+    dib.pixels().fill(0);
+    DrawIconEx(dib.dc, 0, 0, icon, 256, 256, 0, None, DI_NORMAL).ok()?;
+    let _ = GdiFlush();
+    let pixels = dib.pixels();
+    pixels.iter().any(|c| c >> 24 > 32).then(|| pixels.to_vec())
+}
 pub unsafe fn icon_pixels(icon: HBITMAP) -> Vec<u32> {
     let mut bitmap = BITMAP::default();
     let mut pixels = vec![0u32; 256 * 256];
@@ -271,10 +281,38 @@ pub struct Frame {
     stage: ID3D11Buffer,
     target: ID3D11UnorderedAccessView,
 }
+impl Frame {
+    pub fn has_content(&self) -> bool {
+        self.popup.is_some()
+    }
+}
 #[derive(Default)]
 pub struct Atlas {
     texture: Option<Texture>,
     loaded: Vec<(u64, [f32; 3])>,
+}
+pub fn icon_crop(buf: &[u32]) -> [f32; 3] {
+    assert_eq!(buf.len(), 65536);
+    let (mut l, mut r, mut top, mut b) = (256i32, 0i32, 256i32, 0i32);
+    for (j, &color) in buf.iter().enumerate() {
+        if color >> 24 >= 6 {
+            let (x, y) = (j as i32 % 256, j as i32 / 256);
+            l = l.min(x);
+            r = r.max(x + 1);
+            top = top.min(y);
+            b = b.max(y + 1);
+        }
+    }
+    let n = (r - l).max(b - top);
+    if (1..167).contains(&n) {
+        [
+            ((l + r - n) / 2).clamp(0, 256 - n) as f32 / 256.,
+            ((top + b - n) / 2).clamp(0, 256 - n) as f32 / 256.,
+            n as f32 / 256.,
+        ]
+    } else {
+        [0., 0., 1.]
+    }
 }
 impl Atlas {
     pub unsafe fn update<'a>(
@@ -295,27 +333,7 @@ impl Atlas {
         for (i, (id, buf, zoom, running)) in icons.enumerate() {
             let (serial, crop) = &mut self.loaded[i];
             if *serial != id {
-                assert_eq!(buf.len(), 65536);
-                let (mut l, mut r, mut top, mut b) = (256i32, 0i32, 256i32, 0i32);
-                for (j, &color) in buf.iter().enumerate() {
-                    if color >> 24 >= 6 {
-                        let (x, y) = (j as i32 % 256, j as i32 / 256);
-                        l = l.min(x);
-                        r = r.max(x + 1);
-                        top = top.min(y);
-                        b = b.max(y + 1);
-                    }
-                }
-                let n = (r - l).max(b - top);
-                *crop = if (1..167).contains(&n) {
-                    [
-                        ((l + r - n) / 2).clamp(0, 256 - n) as f32 / 256.,
-                        ((top + b - n) / 2).clamp(0, 256 - n) as f32 / 256.,
-                        n as f32 / 256.,
-                    ]
-                } else {
-                    [0., 0., 1.]
-                };
+                *crop = icon_crop(buf);
                 g.ctx
                     .UpdateSubresource(&t.input, i as u32 * 9, None, buf.as_ptr().cast(), 1024, 0);
                 *serial = id;
@@ -516,7 +534,9 @@ impl Glass {
         } else {
             density
         };
-        let (w, h) = if p.tray > 0. {
+        let (w, h) = if p.launcher[0] > 0. {
+            (p.launcher[0], p.launcher[1] + p.motion[1])
+        } else if p.tray > 0. {
             (264., 224.)
         } else {
             (320., 324.)
@@ -570,6 +590,24 @@ impl Glass {
 }
 impl Layout {
     fn update_contrast(&mut self, d: &mut Dib, contrast: &mut [Contrast; 4]) {
+        if self.launcher[0] > 0. {
+            // Choose ink from the final footprint, even on the first small opening frame.
+            let w = self.popup_scale * self.launcher[0];
+            let h = self.popup_scale * self.launcher[1];
+            self.light = contrast[0].sample(
+                d,
+                self.scale,
+                [
+                    self.width / self.scale - 22. - w,
+                    self.launcher[3] - 10. - h,
+                    w,
+                    h,
+                ],
+                None,
+                1.,
+            );
+            return;
+        }
         let width = self.width / self.scale;
         let prefs = crate::settings::current();
         let mode = crate::settings::Prefs::ink(if self.tray > 0. {
@@ -883,6 +921,43 @@ fn premultiply(pixel: u32, a: u32) -> u32 {
     value
 }
 #[test]
+#[ignore = "process-wide counters require a separate test run"]
+fn resize_stress() -> Result<()> {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut ui = Ui::new()?;
+        let mut handles = 0;
+        let mut baseline = None;
+        for i in 0..=200 {
+            let scale = [1., 1.25, 1.5, 1.75, 2.][i % 5];
+            let p = Layout {
+                width: 320. * scale,
+                height: 64. * scale,
+                scale,
+                bar: 1.,
+                popup_scale: 1.,
+                tray: (i % 2) as f32,
+                ..Default::default()
+            };
+            let mut f = g.frame(p.width as _, p.height as _)?;
+            g.popup(&mut f, &mut ui, &p, |_| {})?;
+            g.draw(&mut f, &p, None)?;
+            drop(f);
+            if i == 20 || i == 200 {
+                g.ctx.ClearState();
+                g.ctx.Flush();
+                GetProcessHandleCount(GetCurrentProcess(), &mut handles)?;
+                let gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+                eprintln!("Resize {i}: {handles} handles, {gdi} GDI objects");
+                let (h, n) = *baseline.get_or_insert((handles, gdi));
+                assert!(handles <= h + 8 && gdi <= n + 2);
+            }
+        }
+        Ok(())
+    }
+}
+#[test]
 fn strip_colors_use_premultiplied_alpha() {
     assert_eq!(premultiply(0xffffff, 1), 0x01010101);
     assert_eq!(premultiply(0x123456, 255), 0xff123456);
@@ -999,6 +1074,145 @@ fn material_changes_without_moving_strip() -> Result<()> {
                 }
                 p.calendar = 0.;
             }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn white_glass_edges_and_dock_wave() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut frame = g.frame(360, 112)?;
+        let white = vec![0xffffffffu32; 360 * 112];
+        g.ctx.UpdateSubresource(
+            &frame.desktop.input,
+            0,
+            None,
+            white.as_ptr().cast(),
+            360 * 4,
+            0,
+        );
+        g.ctx.GenerateMips(&frame.desktop.source);
+        let mut p = Layout {
+            width: 360.,
+            height: 112.,
+            scale: 1.,
+            motion: [112., 0., 16., 0.],
+            glass: crate::settings::Prefs::default().style(0),
+            ..Default::default()
+        };
+        let rest = g.draw(&mut frame, &p, None)?.pixels().to_vec();
+        let at = |x: usize, y: usize| y * 360 + x;
+        assert!(luma(rest[at(112, 60)]) > 245.);
+        assert!(rest[at(112, 21)] >> 24 < 80);
+        p.motion[1] = 10.;
+        let raised = g.draw(&mut frame, &p, None)?.pixels();
+        assert_eq!(raised[at(112, 21)] >> 24, 255);
+        assert_eq!(raised[at(265, 21)], rest[at(265, 21)]);
+        assert_eq!(raised[at(112, 101)], rest[at(112, 101)]);
+        p.motion = [0.; 4];
+        p.bar = 1.;
+        p.calendar = 1.;
+        p.open = 1.;
+        p.launcher = [320., 76., 0., 0.];
+        p.panel = [20., 26., 1., 1.];
+        p.glass = crate::settings::Prefs::default().style(1);
+        let menu = g.draw(&mut frame, &p, None)?.pixels();
+        assert!((luma(menu[at(112, 60)]) - luma(rest[at(112, 60)])).abs() < 6.);
+        assert!(luma(menu[at(112, 27)]) < 235.);
+        assert!(menu[at(112, 25)] >> 24 > 15);
+        Ok(())
+    }
+}
+
+#[test]
+fn launcher_opens_without_clipping_or_detached_glass() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut f = g.frame(440, 240)?;
+        let mut p = Layout {
+            width: 440.,
+            height: 240.,
+            scale: 1.,
+            popup_scale: 1.,
+            bar: 1.,
+            calendar: 1.,
+            launcher: [160., 140., 44., 208.],
+            glass: crate::settings::Prefs::default().style(1),
+            ..Default::default()
+        };
+        for step in 1..=20 {
+            p.open = step as f32 / 20.;
+            p.panel = crate::launcher::transform([44., 208.], 330., [160., 140.], p.open);
+            let pixels = g.draw(&mut f, &p, None)?.pixels();
+            let mut last = None;
+            for (y, row) in pixels.as_chunks::<440>().0.iter().enumerate() {
+                assert_eq!(row[0] | row[439], 0);
+                if y == 0 || y == 239 {
+                    assert!(row.iter().all(|&pixel| pixel == 0));
+                }
+                let solid = |pixel: &u32| pixel >> 24 > 96;
+                if let Some(left) = row.iter().position(solid) {
+                    let right = row.iter().rposition(solid).unwrap();
+                    assert!(row[left..=right].iter().all(solid));
+                    if let Some((prev_y, a, b)) = last {
+                        assert!(prev_y + 1 == y && left <= b && right >= a);
+                    }
+                    last = Some((y, left, right));
+                }
+            }
+            assert!(last.is_some());
+            if p.open >= 0.8 {
+                let bottom = p.panel[1] + p.launcher[1] * p.panel[3];
+                assert!(pixels[bottom.ceil() as usize * 440..]
+                    .iter()
+                    .all(|p| p >> 24 < 80));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn launcher_scrolls_rows_without_moving_search() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut ui = Ui::new()?;
+        let mut f = g.frame(320, 220)?;
+        let bg = vec![0xffdddddd_u32; 320 * 220];
+        g.ctx
+            .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 320 * 4, 0);
+        g.ctx.GenerateMips(&f.desktop.source);
+        let mut p = Layout {
+            width: 320.,
+            height: 220.,
+            scale: 1.,
+            bar: 1.,
+            calendar: 1.,
+            open: 1.,
+            launcher: [280., 180., 0., 0.],
+            motion: [50., 104., 0., 0.],
+            panel: [20., 20., 1., 1.],
+            ..Default::default()
+        };
+        g.popup(&mut f, &mut ui, &p, |ui| {
+            ui.ink(0., 1.);
+            ui.rounded(20., 20., 240., 30., 15.);
+            ui.rounded(60., 90., 52., 52., 10.);
+            ui.rounded(160., 194., 52., 52., 10.);
+        })?;
+        for offset in [0, 13, 26, 52, 78, 104] {
+            p.motion[3] = offset as f32;
+            let pixels = g.draw(&mut f, &p, None)?.pixels();
+            assert_eq!(pixels[55 * 320 + 100], 0xff000000);
+            if offset <= 52 {
+                assert_eq!(pixels[(148 - offset) * 320 + 106], 0xff000000);
+            }
+            if offset >= 52 {
+                assert_eq!(pixels[(224 - offset) * 320 + 206], 0xff000000);
+            }
+            assert!(luma(pixels[81 * 320 + 106]) > 120.);
         }
         Ok(())
     }

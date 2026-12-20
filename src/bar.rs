@@ -123,7 +123,7 @@ impl Hit {
 #[test]
 fn scaled_popups_match_input_at_different_dpi() {
     for z in [0.85, 1., 1.25] {
-        for s in [1., 1.25, 1.5, 2.] {
+        for s in [1., 1.25, 1.5, 1.75, 2.] {
             let mut h = Hit {
                 width: 1280.,
                 s,
@@ -149,7 +149,7 @@ fn scaled_popups_match_input_at_different_dpi() {
 }
 #[test]
 fn fixed_strip() {
-    for s in [1., 1.25, 1.5, 2.] {
+    for s in [1., 1.25, 1.5, 1.75, 2.] {
         let h = Hit {
             s,
             width: 1920. / s,
@@ -330,6 +330,9 @@ impl Bar {
     }
     pub unsafe fn close(&mut self) {
         self.tray.close()
+    }
+    pub fn interactive(&self) -> bool {
+        self.requested != 0 || self.tray.open || self.drag
     }
     pub fn cancel(&mut self) {
         self.drag = false;
@@ -622,8 +625,7 @@ impl Bar {
         h: HWND,
         g: &Glass,
         cursor: POINT,
-        now: u64,
-        dt: f32,
+        Tick { now, dt, idle }: Tick,
         matte: Option<bool>,
     ) -> Result<bool> {
         let initial = matte.is_none();
@@ -717,10 +719,13 @@ impl Bar {
         if !fresh && !moving && !light {
             return Ok(false);
         }
+        let time = GetLocalTime();
         if fresh {
             self.next = now
                 + if self.requested != 0 || self.tray.open {
                     66
+                } else if idle {
+                    500.min(1000 - u64::from(time.wMilliseconds))
                 } else {
                     250
                 }
@@ -836,7 +841,6 @@ impl Bar {
             ui.ink(ink, k * 0.19 * prefs.hover as f32 / 50.);
             ui.rounded(cx - w, MID - r, 2. * w, 2. * r, r);
         }
-        let time = GetLocalTime();
         let [status, clock, system, tray_ink] = self.strip_ink;
         ui.ink(status, 1.);
         if prefs.status_dot == 1 {

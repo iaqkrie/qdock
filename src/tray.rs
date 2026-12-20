@@ -15,7 +15,7 @@ struct Icon {
 }
 
 // WIC returns premultiplied BGRA. Only recolour neutral silhouettes, never coloured logos.
-fn monochrome(pixels: &[u8]) -> bool {
+pub(super) fn monochrome(pixels: &[u8]) -> bool {
     let mut darkest = 255;
     let mut brightest = 0;
     for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
@@ -55,6 +55,8 @@ pub struct Tray {
     api: Option<IUIAutomation>,
     arrow: Option<IUIAutomationElement>,
     taskbar: HWND,
+    taskbar_pid: u32,
+    next_check: u64,
     entries: Vec<Entry>,
     primary: usize,
     pins: Vec<u32>,
@@ -62,6 +64,7 @@ pub struct Tray {
     pub pressed: Option<usize>,
     pub progress: Spring,
     page: usize,
+    wheel_delta: i32,
     hover: Option<usize>,
     since: u64,
     clipped: HWND,
@@ -126,23 +129,27 @@ unsafe fn clip(host: HWND, on: bool) -> bool {
         .0 != 0
         && result != 0
 }
+fn parse_pins(data: &[u8]) -> Option<Vec<u32>> {
+    let mut pins = Vec::new();
+    for v in std::str::from_utf8(data).ok()?.split_whitespace() {
+        let key = u32::from_str_radix(v, 16).ok()?;
+        if pins.len() >= 8 || pins.contains(&key) {
+            return None;
+        }
+        pins.push(key);
+    }
+    Some(pins)
+}
+#[test]
+fn validate_tray_pins_before_applying() {
+    assert_eq!(parse_pins(b"01\nff"), Some(vec![1, 255]));
+    for invalid in [b"01\n!".as_slice(), b"AA aa", b"1 2 3 4 5 6 7 8 9", b"\xff"] {
+        assert!(parse_pins(invalid).is_none());
+    }
+}
 impl Tray {
     pub unsafe fn init(&mut self, ui: &Ui) -> Result<()> {
-        match std::fs::read_to_string(config("tray")?) {
-            Ok(s) => {
-                for v in s.split_whitespace() {
-                    if self.pins.len() >= 8 {
-                        return Err(Error::new(E_FAIL, "Повреждён файл закреплений трея"));
-                    }
-                    let key = u32::from_str_radix(v, 16)
-                        .map_err(|_| Error::new(E_FAIL, "Повреждён файл закреплений трея"))?;
-                    self.pins.push(key)
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.api = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        self.pins = load_config("tray", 65536, parse_pins)?.unwrap_or_default();
         self.refresh(ui, false);
         if !self.pins.is_empty() {
             self.retry = 2000
@@ -229,29 +236,49 @@ impl Tray {
         if !self.clipped.is_invalid() {
             return;
         }
-        let previous = self.taskbar;
-        self.taskbar = find(TASKBAR);
+        let taskbar = find(TASKBAR);
+        let pid = owner(taskbar);
+        if self.taskbar != taskbar || self.taskbar_pid != pid {
+            self.taskbar = taskbar;
+            self.taskbar_pid = pid;
+            self.arrow = None;
+            self.entries.clear();
+            self.primary = 0;
+            self.page = 0;
+            self.hover = None;
+            self.pressed = None;
+            self.native = false;
+        }
+        if taskbar.is_invalid() || pid == 0 {
+            return;
+        }
+        if self.api.is_none() {
+            self.api = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        }
+        let max_width = 36. * scale();
         let arrow = self
             .api
             .as_ref()
+            // Explorer's XAML button class varies between builds.
             .and_then(|api| {
-                elements(
-                    api,
-                    self.taskbar,
-                    UIA_ClassNamePropertyId,
-                    "SystemTray.NormalButton",
-                )
-                .ok()
+                elements(api, taskbar, UIA_AutomationIdPropertyId, "SystemTrayIcon").ok()
             })
             .and_then(|list| {
-                list.into_iter().find(|b| {
-                    b.CurrentAutomationId().is_ok_and(|s| s == "SystemTrayIcon")
-                        && b.CurrentBoundingRectangle()
-                            .is_ok_and(|r| (r.right - r.left) as f32 <= 36. * scale())
-                })
+                list.into_iter()
+                    .filter(|b| {
+                        b.CurrentBoundingRectangle().is_ok_and(|r| {
+                            r.right >= r.left && (r.right - r.left) as f32 <= max_width
+                        }) && b
+                            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                            .is_ok()
+                    })
+                    .min_by_key(|b| {
+                        !b.CurrentClassName()
+                            .is_ok_and(|s| s == "SystemTray.NormalButton")
+                    })
             });
         // Explorer can stop exposing the chevron after its taskbar is hidden.
-        if arrow.is_some() || previous != self.taskbar {
+        if arrow.is_some() {
             self.arrow = arrow;
         }
 
@@ -269,6 +296,7 @@ impl Tray {
                 self.native = false;
                 return;
             } else {
+                self.arrow = None;
                 self.finish()
             }
         }
@@ -288,14 +316,14 @@ impl Tray {
         self.finish()
     }
     pub unsafe fn tick(&mut self, ui: &Ui, now: u64) {
-        if self.taskbar != find(TASKBAR) {
-            self.finish();
-            self.entries.clear();
-            self.primary = 0;
-            self.page = 0;
-            self.pressed = None;
-            self.refresh(ui, false);
-            self.retry = now + 2000;
+        if now >= self.next_check {
+            self.next_check = now + 500;
+            let taskbar = find(TASKBAR);
+            if self.taskbar != taskbar || self.taskbar_pid != owner(taskbar) {
+                self.finish();
+                self.refresh(ui, false);
+                self.retry = now + 2000;
+            }
         }
         if self.retry > 0
             && (now >= self.retry || (self.arrow.is_some() && !find(GUARD).is_invalid()))
@@ -430,7 +458,11 @@ impl Tray {
     pub fn scroll(&mut self, delta: i32) {
         let pages = self.entries.len().div_ceil(PAGE);
         if pages > 1 && self.pressed.is_none() {
-            self.page = (self.page as i32 - delta.signum()).rem_euclid(pages as i32) as _;
+            let steps = wheel_steps(&mut self.wheel_delta, delta);
+            if steps == 0 {
+                return;
+            }
+            self.page = (self.page as i32 - steps).rem_euclid(pages as i32) as _;
             self.hover = None
         }
     }

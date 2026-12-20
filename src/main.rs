@@ -4,6 +4,7 @@ mod calendar;
 mod dock;
 mod graphics;
 mod hardware;
+mod launcher;
 mod settings;
 mod tray;
 use graphics::*;
@@ -26,10 +27,23 @@ fn flag(b: bool) -> f32 {
     b as u8 as f32
 }
 fn scale() -> f32 {
-    unsafe { GetDpiForSystem() as f32 / 96. }
+    primary_dpi() as f32 / 96.
 }
 fn wheel(w: WPARAM) -> i32 {
     (w.0 >> 16) as i16 as i32
+}
+fn wheel_steps(remainder: &mut i32, delta: i32) -> i32 {
+    let total = *remainder + delta;
+    *remainder = total % 120;
+    total / 120
+}
+#[test]
+fn wheel_preserves_partial_and_multiple_steps() {
+    let mut remainder = 0;
+    assert_eq!(wheel_steps(&mut remainder, -30), 0);
+    assert_eq!(wheel_steps(&mut remainder, -240), -2);
+    assert_eq!(wheel_steps(&mut remainder, 120), 0);
+    assert_eq!(wheel_steps(&mut remainder, 30), 1);
 }
 fn down(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
@@ -42,6 +56,70 @@ fn alert(s: &str) {
 fn config(kind: &str) -> Result<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::from(E_FAIL))?;
     Ok(PathBuf::from(root).join(format!("qDock-{kind}.txt")))
+}
+fn load_config<T>(
+    kind: &str,
+    limit: u64,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>> {
+    use std::io::{ErrorKind, Read};
+    let path = config(kind)?;
+    let mut bytes = Vec::new();
+    match std::fs::File::open(&path) {
+        Ok(file) => file.take(limit + 1).read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::new(E_FAIL, format!("{}: {e}", path.display()))),
+    };
+    if bytes.len() as u64 <= limit {
+        if let Some(data) = parse(&bytes) {
+            return Ok(Some(data));
+        }
+    }
+    if std::env::args_os().any(|a| a == "--test") {
+        return Err(Error::new(
+            E_INVALIDARG,
+            format!("Invalid {}", path.display()),
+        ));
+    }
+    let backup = backup_invalid(&path)?;
+    let message = format!(
+        "Файл повреждён или несовместим. Используются исходные настройки.\nКопия сохранена в {}",
+        backup.display()
+    );
+    diagnose(&message);
+    alert(&message);
+    Ok(None)
+}
+fn backup_invalid(path: &std::path::Path) -> Result<PathBuf> {
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    for i in 0..1000 {
+        let backup = path.with_added_extension(format!("{i}.bak"));
+        // MoveFileW never replaces an existing backup.
+        match unsafe { MoveFileW(&HSTRING::from(path), &HSTRING::from(backup.as_path())) } {
+            Ok(()) => return Ok(backup),
+            Err(e)
+                if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                    || e.code() == ERROR_FILE_EXISTS.to_hresult() =>
+            {
+                continue
+            }
+            Err(e) => return Err(Error::new(e.code(), format!("{}: {e}", path.display()))),
+        }
+    }
+    Err(Error::from(ERROR_ALREADY_EXISTS))
+}
+#[test]
+fn corrupt_files_never_replace_previous_backups() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("qdock-backup-{}.txt", std::process::id()));
+    write_file(&path, b"old")?;
+    let old = backup_invalid(&path)?;
+    write_file(&path, b"new")?;
+    let new = backup_invalid(&path)?;
+    assert_eq!(std::fs::read(&old)?, b"old");
+    assert_eq!(std::fs::read(&new)?, b"new");
+    std::fs::remove_file(old)?;
+    std::fs::remove_file(new)?;
+    Ok(())
 }
 fn save_file(kind: &str, bytes: &[u8]) -> Result<()> {
     write_file(&config(kind)?, bytes)
@@ -60,6 +138,7 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 fn save(kind: &str, bytes: &[u8]) {
     if let Err(e) = save_file(kind, bytes) {
+        diagnose(&format!("Save {kind}: {e}"));
         alert(&format!("Не удалось сохранить закрепления\n{e}"))
     }
 }
@@ -213,8 +292,13 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             LOST.set(h);
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_POWERBROADCAST => {
+            MOVING.set(HWND::default());
             RESCAN.set(true);
+            LRESULT((msg == WM_POWERBROADCAST) as _)
+        }
+        WM_CLOSE if launcher::is_window(h) => {
+            let _ = ShowWindow(h, SW_HIDE);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -235,6 +319,9 @@ unsafe extern "system" fn event(
 ) {
     if h.is_invalid() || obj != 0 || child != 0 {
         return;
+    }
+    if msg == EVENT_OBJECT_HIDE && h == MOVING.get() {
+        MOVING.set(HWND::default());
     }
     if msg == EVENT_SYSTEM_MOVESIZESTART {
         MOVING.set(h)
@@ -303,6 +390,8 @@ unsafe fn window(class: PCWSTR, bar: bool) -> Result<HWND> {
         | WS_EX_TOPMOST
         | if bar {
             WS_EX_NOACTIVATE
+        } else if class.as_wide() == w!("qDockLauncher").as_wide() {
+            WINDOW_EX_STYLE(0)
         } else {
             WS_EX_ACCEPTFILES
         };
@@ -323,6 +412,12 @@ unsafe fn window(class: PCWSTR, bar: bool) -> Result<HWND> {
     SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)?;
     Ok(h)
 }
+#[derive(Clone, Copy, Default)]
+struct Tick {
+    now: u64,
+    dt: f32,
+    idle: bool,
+}
 unsafe fn run() -> Result<()> {
     let preview = std::env::args_os().any(|a| a == "--preview");
     let test = std::env::args_os().any(|a| a == "--test");
@@ -332,7 +427,7 @@ unsafe fn run() -> Result<()> {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
     RoInitialize(RO_INIT_SINGLETHREADED)?;
-    settings::load();
+    settings::load()?;
     let mut prefs = settings::current();
     let h = window(w!("qDock"), false)?;
     let top = window(w!("qDockTopBar"), true)?;
@@ -341,15 +436,17 @@ unsafe fn run() -> Result<()> {
     let mut bar = bar::Bar::new()?;
     let mut cursor = POINT::default();
     dock.scan(preview);
-    dock.draw(h, &g, cursor, 0, 0., true)?;
-    bar.draw(top, &g, cursor, 0, 0., None)?;
+    dock.draw(h, &g, cursor, Tick::default(), true)?;
+    bar.draw(top, &g, cursor, Tick::default(), None)?;
     if test {
         return Ok(());
     }
     bar.init()?;
+    let mut launcher = launcher::Launcher::new(&dock, preview)?;
     let mut guard = None;
     if !preview {
         for (a, b) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
@@ -390,8 +487,14 @@ unsafe fn run() -> Result<()> {
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
         TIMER_ALL_ACCESS.0,
     )?;
+    use std::os::windows::io::AsRawHandle;
+    let mut waits = vec![timer];
+    if let Some(child) = &guard {
+        waits.push(HANDLE(child.as_raw_handle()));
+    }
     let start = Instant::now();
     let mut last = start;
+    let mut active_until = 1000;
     let mut last_scan = None;
     let mut fg = HWND::default();
     loop {
@@ -416,7 +519,9 @@ unsafe fn run() -> Result<()> {
                 let _ = DestroyWindow(h);
                 return Ok(());
             }
-            if (m.hwnd == h || m.hwnd == top)
+            if m.hwnd == launcher.h {
+                launcher.input(&m, &mut dock, preview);
+            } else if (m.hwnd == h || m.hwnd == top)
                 && matches!(
                     m.message,
                     WM_MOUSEMOVE
@@ -429,7 +534,9 @@ unsafe fn run() -> Result<()> {
                 )
             {
                 if m.hwnd == h {
-                    if m.message != WM_MOUSEMOVE {
+                    if dock.on_button(m.pt) && matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONUP) {
+                        launcher.toggle(m.message == WM_RBUTTONUP);
+                    } else if m.message != WM_MOUSEMOVE {
                         dock.input(h, m.message, m.wParam, m.pt, preview);
                         last_scan = None
                     }
@@ -448,8 +555,23 @@ unsafe fn run() -> Result<()> {
                 bar.cancel()
             }
         }
+        let previous = cursor;
         let _ = GetCursorPos(&mut cursor);
-        let interval = if RESCAN.get() { 60 } else { 1000 };
+        if cursor != previous || RESCAN.get() || !MOVING.get().is_invalid() {
+            if now >= active_until {
+                dock.next = 0;
+                bar.next = 0;
+            }
+            active_until = now + 800;
+        }
+        let idle = now >= active_until && !bar.interactive() && !launcher.open;
+        let interval = if RESCAN.get() {
+            60
+        } else if idle {
+            2000
+        } else {
+            1000
+        };
         if last_scan.is_none_or(|t| now >= t + interval) || fg != GetForegroundWindow() {
             RESCAN.set(false);
             fg = GetForegroundWindow();
@@ -458,28 +580,46 @@ unsafe fn run() -> Result<()> {
         }
         let next = settings::current();
         if prefs != next {
-            if prefs.dock_size != next.dock_size {
+            launcher.configure(preview);
+            if prefs.dock_size != next.dock_size || prefs.launcher_button != next.launcher_button {
                 dock.layout(preview);
             }
             prefs = next;
             dock.next = 0;
             bar.next = 0;
         }
-        let dt = dt * prefs.speed();
-        let mut moving = dock.draw(h, &g, cursor, now, dt, false)?;
+        let tick = Tick {
+            now,
+            dt: dt * prefs.speed(),
+            idle,
+        };
+        dock.launcher_open = launcher.open;
+        let mut moving = dock.draw(h, &g, cursor, tick, false)?;
+        moving |= launcher.draw(&g, &dock, cursor, tick)?;
         if dock.full {
             bar.hide(top)
         } else {
-            moving |= bar.draw(top, &g, cursor, now, dt, Some(dock.matte))?
+            moving |= bar.draw(top, &g, cursor, tick, Some(dock.matte))?
         }
-        let delay = if moving { 8. } else { 24. };
+        let delay = if moving {
+            8.
+        } else if !idle {
+            24.
+        } else if dock.full {
+            200.
+        } else {
+            64.
+        };
         let due = -((delay - before.elapsed().as_secs_f64() * 1000.).max(1.) * 10000.) as i64;
         SetWaitableTimer(timer, &due, 0, None, None, false)?;
-        MsgWaitForMultipleObjects(Some(&[timer]), false, INFINITE, QS_ALLINPUT);
+        if MsgWaitForMultipleObjects(Some(&waits), false, INFINITE, QS_ALLINPUT) == WAIT_FAILED {
+            return Err(Error::from_thread());
+        }
     }
 }
 fn main() {
     if let Err(e) = unsafe { run() } {
+        diagnose(&format!("qDock: {e}"));
         let h = find(w!("qDock"));
         if owner(h) == std::process::id() {
             unsafe {

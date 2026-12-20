@@ -75,6 +75,11 @@ unsafe fn clip(host: HWND) -> bool {
     true
 }
 unsafe extern "system" fn proxy(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        // Keep the window properties alive until restore() has read them.
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
     if msg == CLIP {
         let host = HWND(lp.0 as _);
         if let Some(active) = REGION.take() {
@@ -90,7 +95,7 @@ unsafe extern "system" fn proxy(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         REGISTERED.set(false);
         POSITION.set(true);
     }
-    if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE)
+    if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_POWERBROADCAST)
         || (msg == WM_APP + 1 && wp.0 == ABN_POSCHANGED as usize)
     {
         POSITION.set(true);
@@ -108,12 +113,10 @@ unsafe fn position(data: &mut APPBARDATA) -> bool {
     POSITION.set(false);
     data.rc = rect(0, 0, screen().right, bar_height());
     if SHAppBarMessage(ABM_QUERYPOS, data) == 0 {
-        POSITION.set(true);
         return false;
     }
     data.rc.bottom = data.rc.top + bar_height();
     if SHAppBarMessage(ABM_SETPOS, data) == 0 {
-        POSITION.set(true);
         return false;
     }
     SetWindowPos(
@@ -234,9 +237,14 @@ unsafe fn run() -> Result<()> {
     }
 
     let mut next = Instant::now();
-    while WaitForSingleObject(parent, 0) == WAIT_TIMEOUT && IsWindow(Some(dock)).as_bool() {
+    let mut retrying = false;
+    'running: while WaitForSingleObject(parent, 0) == WAIT_TIMEOUT && IsWindow(Some(dock)).as_bool()
+    {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                break 'running;
+            }
             DispatchMessageW(&msg);
         }
         if Instant::now() >= next {
@@ -245,13 +253,25 @@ unsafe fn run() -> Result<()> {
                     REGION.set(Some(active))
                 }
             }
-            if POSITION.get() {
-                position(&mut data);
+            if POSITION.get() && !position(&mut data) {
+                if !retrying {
+                    diagnose("qDockGuard: retrying AppBar reservation");
+                }
+                retrying = true;
+                POSITION.set(true);
+            } else {
+                retrying = false;
+                hide(hwnd, dock);
             }
-            hide(hwnd, dock);
             next = Instant::now() + Duration::from_millis(250);
         }
-        MsgWaitForMultipleObjects(Some(&[parent]), false, 250, QS_ALLINPUT);
+        if MsgWaitForMultipleObjects(Some(&[parent]), false, 250, QS_ALLINPUT) == WAIT_FAILED {
+            diagnose(&format!(
+                "qDockGuard: wait failed: {}",
+                Error::from_thread()
+            ));
+            break;
+        }
     }
     drop(REGION.take());
     if REGISTERED.get() {
@@ -260,8 +280,36 @@ unsafe fn run() -> Result<()> {
     restore(hwnd);
     DestroyWindow(hwnd)
 }
+#[test]
+fn display_and_shell_changes_renew_reservation() {
+    CREATED.set(WM_APP + 10);
+    for msg in [
+        WM_DPICHANGED,
+        WM_DISPLAYCHANGE,
+        WM_POWERBROADCAST,
+        CREATED.get(),
+    ] {
+        REGISTERED.set(true);
+        POSITION.set(false);
+        unsafe {
+            proxy(HWND::default(), msg, WPARAM(0), LPARAM(0));
+        }
+        assert!(POSITION.get());
+        assert_eq!(REGISTERED.get(), msg != CREATED.get());
+    }
+}
+#[test]
+fn close_requests_cleanup_before_destroying_window() {
+    unsafe {
+        let mut msg = MSG::default();
+        proxy(HWND::default(), WM_CLOSE, WPARAM(0), LPARAM(0));
+        assert!(PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool());
+        assert_eq!(msg.message, WM_QUIT);
+    }
+}
 fn main() {
-    if unsafe { run() }.is_err() {
+    if let Err(e) = unsafe { run() } {
+        diagnose(&format!("qDockGuard: {e}"));
         std::process::exit(1)
     }
 }

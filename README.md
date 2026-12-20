@@ -25,6 +25,33 @@ Keep `qDock.exe` and `qDockGuard.exe` in the same folder. Build both before runn
 
 Existing dock and tray pins are read from `%LOCALAPPDATA%\qDock-pins.txt` and `%LOCALAPPDATA%\qDock-tray.txt`.
 
+If a local profile or pin list is invalid, qDock moves the original to a numbered backup such as `qDock-settings.txt.0.bak`, shows its location and uses defaults for that file. A read or backup failure stops startup to protect the original. The hidden `--test` run does not move files. Critical errors and recovery notices are logged locally in `%LOCALAPPDATA%\qDock.log` with a Unix timestamp and process ID.
+
+## App launcher
+
+Tap **Win** or click the four-square button on the dock. The glass menu opens from the button and centers above the dock. The first regular launch copies your dock pins into a separate list in `%LOCALAPPDATA%\qDock-launcher.txt`. Only pinned apps appear initially.
+
+- Type to search Windows AppsFolder, including Store applications. Search accepts initials and tries the other English or Russian keyboard layout. Backspace clears one character.
+- Press **Tab** to switch between pins and all apps. Right-clicking the dock's launcher button opens all apps directly. Each alphabetical group starts on a new row. Names beginning with numbers or symbols appear under **#**.
+- Scroll continuously through up to six visible rows of six apps. A wheel notch moves one row, and smaller touchpad movements can stop between rows. Page Up and Page Down move by one viewport. Use the arrow keys and **Enter**, or click an app. Press **Esc**, tap **Win** again or click outside to close.
+- Right-click an app to pin or unpin it in the menu or pin it to the dock.
+- Under **Настройки qDock → Приложения**, choose the glass material, menu scale, initial list, search field visibility, Win shortcut and dock button. Preview mode leaves Win with Windows.
+
+## Verification
+
+Windows CI checks formatting, Clippy, tests and both release binaries on pushes and pull requests. The separate `resize_stress` test uses Direct3D WARP and process-wide counters, so run it alone.
+
+```powershell
+cargo test --locked --bin qDock resize_stress -- --ignored --nocapture
+```
+
+Run the following checks separately on an interactive Windows desktop after building both release binaries and closing qDock.
+
+- `.\tests\measure.ps1 -Seconds 120` runs preview mode, samples CPU time, memory, handles, GDI and USER objects and reports GPU counters when available. Leave the pointer still for an idle comparison. CPU usage is relative to one core. GPU time is summed across engines.
+- `.\tests\recovery.ps1` temporarily hides the Windows taskbar and changes the primary work area. Windows may move. It tests normal shutdown, forced termination of each test process and recovery of three corrupt files in a temporary profile. It leaves the test logs and backups in `%TEMP%\qdock-recovery-*`.
+
+Before a prerelease, also check Explorer restart, sleep and resume, switching the primary monitor, disconnecting a display and changing scale from 100% to 200% on real hardware. Verify that tray buttons work, the bar stays on the primary display and exiting restores the taskbar and work area.
+
 ## Appearance
 
 Right-click the dock and select **Настройки qDock…**. Open the calendar, tray or Control Center and leave it open while adjusting the sliders. Changes appear immediately.
@@ -59,7 +86,7 @@ If qDock stops responding, end `qDock.exe` in Task Manager. **Leave `qDockGuard.
 
 ## Alpha limitations
 
-- qDock does not yet include a Start menu replacement.
+- Launcher discovery depends on the applications exposed by Windows AppsFolder. A newly installed app may require reopening the menu after 30 seconds.
 - Tray icon availability depends on the version of Windows Explorer and the images in the Windows icon cache.
 
 ## Source layout

@@ -113,6 +113,14 @@ options! {
         calendar_lens: "Линза при наведении", SWITCH, 1;
         month_speed: "Смена месяцев", Range(60, 150,"%"), 100;
     }
+    "Приложения", "\u{e71d}", "Начните печатать для поиска. Tab переключает список приложений." => {
+        launcher_style: "Стекло", STYLE, 1;
+        launcher_size: "Размер меню", SIZE, 100;
+        launcher_all: "При открытии", Choice(&["Закреплённые","Все"]), 0;
+        launcher_search: "Строка поиска", Choice(&["При вводе","Всегда"]), 0;
+        launcher_win: "Открывать клавишей Win", SWITCH, 1;
+        launcher_button: "Кнопка в доке", SWITCH, 1;
+    }
     "Clear", "\u{ea3a}", "Прозрачное стекло. Изменения видны на всех элементах Clear." => {
         clear_blur: "Размытие", PERCENT, 12;
         clear_refraction: "Преломление", PERCENT, 50;
@@ -210,7 +218,7 @@ impl Prefs {
         ]
     }
     pub(super) fn encode(mut self) -> String {
-        let mut out = String::from("qdock=1\n");
+        let mut out = String::from("qdock=2\n");
         for row in PAGES.iter().flat_map(|p| p.rows) {
             out.push_str(&format!("{}={}\n", row.key, (row.value)(&mut self)));
         }
@@ -219,7 +227,8 @@ impl Prefs {
     pub(super) fn parse(text: &str) -> Option<Self> {
         let mut p = Self::default();
         let text = text.trim_start_matches('\u{feff}').trim();
-        let modern = text.starts_with("qdock=1\n") || text.starts_with("qdock=1\r\n");
+        let version = text.lines().next()?;
+        let modern = matches!(version, "qdock=1" | "qdock=2");
         let mut seen = std::collections::HashSet::new();
         for line in text
             .lines()
@@ -233,9 +242,16 @@ impl Prefs {
                 return None;
             }
             if !modern && key == "popup_text" && v <= 2 {
-                p.tray_text = v;
-                p.center_text = v;
-                p.calendar_text = v;
+                // Explicit per-surface values override legacy defaults in either order.
+                if !seen.contains("tray_text") {
+                    p.tray_text = v;
+                }
+                if !seen.contains("center_text") {
+                    p.center_text = v;
+                }
+                if !seen.contains("calendar_text") {
+                    p.calendar_text = v;
+                }
                 continue;
             }
             let row = PAGES.iter().flat_map(|p| p.rows).find(|r| r.key == key)?;
@@ -244,12 +260,16 @@ impl Prefs {
                 return None;
             }
             *(row.value)(&mut p) = v;
-            if !modern && key == "shadow" {
+            if !modern && key == "shadow" && !seen.contains("clear_shadow") {
                 p.clear_shadow = v;
             }
         }
         if seen.is_empty()
-            || (modern && seen.len() != PAGES.iter().map(|page| page.rows.len()).sum::<usize>())
+            || (modern
+                && PAGES.iter().flat_map(|page| page.rows).any(|row| {
+                    !seen.contains(row.key)
+                        && !(version == "qdock=1" && row.key.starts_with("launcher_"))
+                }))
         {
             return None;
         }

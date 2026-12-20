@@ -1,0 +1,21 @@
+name: Windows CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all --check
+      # Clippy 1.99 also flags const blocks expanded by thread_local!.
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings -A clippy::missing_const_for_thread_local
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --bin qDock resize_stress -- --ignored
+      - run: cargo +stable build --release --locked --bins
